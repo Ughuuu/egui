@@ -817,10 +817,24 @@ impl ScrollArea {
             Rect::from_min_size(ui.available_rect_before_wrap().min, Vec2::ZERO),
             "ScrollArea",
         );
-        let mut state = State::load(&ctx, id).unwrap_or_default();
+        let loaded = State::load(&ctx, id);
+        let laid_out = loaded.is_some();
+        let mut state = loaded.unwrap_or_default();
 
-        state.offset.x = offset_x.unwrap_or(state.offset.x);
-        state.offset.y = offset_y.unwrap_or(state.offset.y);
+        // An offset set by code is where the area goes: any fling or scroll
+        // animation under way stops there, and once the area has been laid
+        // out it lands inside the content, so it never rubber-bands back.
+        for (d, asked) in [offset_x, offset_y].into_iter().enumerate() {
+            if let Some(asked) = asked {
+                state.offset[d] = if laid_out {
+                    scroll_bounds(state.max_offset[d]).clamp(asked)
+                } else {
+                    asked
+                };
+                state.vel[d] = 0.0;
+                state.offset_target[d] = None;
+            }
+        }
 
         let show_bars: Vec2b = match scroll_bar_visibility {
             ScrollBarVisibility::AlwaysHidden => Vec2b::FALSE,
