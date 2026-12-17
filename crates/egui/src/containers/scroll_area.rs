@@ -372,6 +372,18 @@ impl AddAssign for ScrollSource {
     }
 }
 
+/// A drag of the contents that the caller tracks itself, for [`ScrollArea::content_drag`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContentDrag {
+    /// The pointer is down, and moved by this much (in ui points) since the last pass.
+    ///
+    /// Zero holds the contents still, stopping any coasting or springing back.
+    Held(Vec2),
+
+    /// The pointer let go this pass, moving at this velocity (in ui points per second).
+    Released(Vec2),
+}
+
 /// Add vertical and/or horizontal scrolling to a contained [`Ui`].
 ///
 /// By default, scroll bars only show up when needed, i.e. when the contents
@@ -420,6 +432,7 @@ pub struct ScrollArea {
     on_hover_cursor: Option<CursorIcon>,
     on_drag_cursor: Option<CursorIcon>,
     scroll_source: ScrollSource,
+    content_drag: Option<ContentDrag>,
     wheel_scroll_multiplier: Vec2,
 
     content_margin: Option<Margin>,
@@ -475,6 +488,7 @@ impl ScrollArea {
             on_hover_cursor: None,
             on_drag_cursor: None,
             scroll_source: ScrollSource::default(),
+            content_drag: None,
             wheel_scroll_multiplier: Vec2::splat(1.0),
             content_margin: None,
             stick_to_end: Vec2b::FALSE,
@@ -654,6 +668,19 @@ impl ScrollArea {
         self
     }
 
+    /// Drag the contents from a pointer the caller tracks itself,
+    /// for instance to only scroll once a finger has moved a certain distance.
+    ///
+    /// The contents follow the pointer, coast and rubber-band exactly as they do for [`ScrollSource::drag`],
+    /// which should then be [`DragScroll::Never`].
+    ///
+    /// Pass [`ContentDrag::Held`] every pass the pointer is down, then [`ContentDrag::Released`] once.
+    #[inline]
+    pub fn content_drag(mut self, content_drag: Option<ContentDrag>) -> Self {
+        self.content_drag = content_drag;
+        self
+    }
+
     /// The scroll amount caused by a mouse wheel scroll is multiplied by this amount.
     ///
     /// Independent for each scroll direction. Defaults to `Vec2{x: 1.0, y: 1.0}`.
@@ -802,6 +829,7 @@ impl ScrollArea {
             on_hover_cursor,
             on_drag_cursor,
             scroll_source,
+            content_drag,
             wheel_scroll_multiplier,
             content_margin: _, // Used elsewhere
             stick_to_end,
@@ -875,6 +903,48 @@ impl ScrollArea {
 
         let inner_rect = Rect::from_min_size(available_outer.min, inner_size);
 
+        let kinetic_style = ui.spacing().scroll.kinetic;
+
+        let axis_physics: [AxisPhysics; 2] = core::array::from_fn(|d| AxisPhysics {
+            bounds: scroll_bounds(state.max_offset[d]),
+            viewport_extent: inner_size[d],
+            style: KineticScrollStyle {
+                // Only rubber-band along axes that actually have something to scroll:
+                rubber_band: kinetic_style.rubber_band
+                    && direction_enabled[d]
+                    && state.content_is_too_large[d],
+                ..kinetic_style
+            },
+        });
+
+        // Applied before the contents are placed, so that they keep up with the pointer:
+        if let Some(content_drag) = content_drag {
+            for d in 0..2 {
+                if direction_enabled[d] {
+                    match content_drag {
+                        ContentDrag::Held(pointer_delta) => {
+                            let physics = &axis_physics[d];
+                            // Offset has an inverted coordinate system compared to the pointer:
+                            let offset = physics.drag(state.offset[d], -pointer_delta[d]);
+                            state.offset[d] = if physics.is_rubber_banding(offset) {
+                                offset
+                            } else {
+                                physics.clamp(offset)
+                            };
+                            state.vel[d] = 0.0;
+                            if pointer_delta[d] != 0.0 {
+                                state.scroll_stuck_to_end[d] = false;
+                                state.offset_target[d] = None;
+                            }
+                        }
+                        ContentDrag::Released(pointer_velocity) => {
+                            state.vel[d] = -pointer_velocity[d];
+                        }
+                    }
+                }
+            }
+        }
+
         let mut content_max_size = inner_size;
 
         if true {
@@ -926,20 +996,7 @@ impl ScrollArea {
         let viewport = Rect::from_min_size(Pos2::ZERO + state.offset, inner_size);
         let dt = ui.input(|i| i.stable_dt).at_most(0.1);
 
-        let kinetic_style = ui.spacing().scroll.kinetic;
         let mut rubber_banding = Vec2b::FALSE;
-
-        let axis_physics: [AxisPhysics; 2] = core::array::from_fn(|d| AxisPhysics {
-            bounds: scroll_bounds(state.max_offset[d]),
-            viewport_extent: inner_size[d],
-            style: KineticScrollStyle {
-                // Only rubber-band along axes that actually have something to scroll:
-                rubber_band: kinetic_style.rubber_band
-                    && direction_enabled[d]
-                    && state.content_is_too_large[d],
-                ..kinetic_style
-            },
-        });
 
         let background_drag_response = if scroll_source.drag.enabled(ui.ctx())
             && ui.is_enabled()
@@ -984,6 +1041,10 @@ impl ScrollArea {
                     state.scroll_stuck_to_end[d] = false;
                     state.offset_target[d] = None;
                 }
+            }
+        } else if let Some(ContentDrag::Held(_)) = content_drag {
+            for d in 0..2 {
+                rubber_banding[d] = axis_physics[d].is_rubber_banding(state.offset[d]);
             }
         } else {
             // Apply the cursor velocity to the scroll area when the user releases the drag.
